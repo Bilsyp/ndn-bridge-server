@@ -17,10 +17,9 @@ Butuh Node.js dan NFD yang jalan di mesin yang sama (atau set `NDNTS_UPLINK`).
 ```bash
 npm install
 # buat .env dulu, lihat bagian Konfigurasi
-npm run dev   # nodemon server.js
+npm start     # node server.js
+npm run dev   # sama, dengan nodemon (auto-restart saat file berubah)
 ```
-
-Tanpa nodemon: `node server.js`.
 
 ## Konfigurasi (`.env`)
 
@@ -77,10 +76,8 @@ PORT=5152
 Script untuk membuat bridge fresh sebelum tiap run eksperimen (stop, hapus repo memo, start,
 tunggu siap). Lihat komentar di kepala script (`./reset-bridge.sh --help`).
 
-Perhatikan dua default di script ini:
+Default-nya mengikuti bridge sendiri, jadi biasanya cukup `./reset-bridge.sh`:
 
-- `WS_PORT` default **`5153`**, sedangkan `.env` contoh di atas memakai `5152`. Set
-  `WS_PORT` sama dengan `PORT`, misalnya `WS_PORT=5152 ./reset-bridge.sh`.
-- `START_CMD` default `npm run start`, padahal `package.json` hanya punya script `dev`.
-  Jalankan dengan `START_CMD="node server.js" ./reset-bridge.sh` (atau tambahkan script
-  `start`).
+- `START_CMD` default `npm run start` (= `node server.js`).
+- `WS_PORT` (port yang ditunggu/di-stop) default sama dengan port bridge: env `PORT`, lalu
+  `PORT` di `.env`, lalu `5152`. Set `WS_PORT` hanya kalau perlu memaksa port lain.

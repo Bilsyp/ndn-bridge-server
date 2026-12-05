@@ -1,45 +1,66 @@
 /**
- * queueManager.js
- * Mengatur konkurensi request ke AI Server agar tidak overload.
- * Jika queue penuh, request lama dibuang (drop-oldest strategy).
+ * queue-manager.js
+ * Membatasi konkurensi request ke AI server.
+ *
+ * Perubahan dari versi lama:
+ *  - B3: kalau antrean penuh, yang dibuang (drop-oldest) adalah job TERTUA dan
+ *        fallback dikirim ke PEMILIK job itu, bukan ke request yang baru masuk.
+ *  - B4: tiap job punya deadline. Job yang sudah basi waktu gilirannya tiba
+ *        tidak dijalankan (client sudah keburu timeout), langsung onDrop("EXPIRED").
+ *  - Error di dalam job tidak ditelan diam-diam: diteruskan ke onDrop("TASK_ERROR").
  */
 
-const MAX_CONCURRENT = 2;
-const MAX_QUEUE = 3;
+const MAX_CONCURRENT = Number(process.env.AI_MAX_CONCURRENT ?? 2);
+const MAX_QUEUE = Number(process.env.AI_MAX_QUEUE ?? 3);
 
 let activeCount = 0;
-const taskQueue = [];
+const jobQueue = [];
 
-/**
- * Menjalankan task berikutnya dari queue jika slot tersedia.
- */
 function runNext() {
-  if (activeCount >= MAX_CONCURRENT || taskQueue.length === 0) return;
+  while (activeCount < MAX_CONCURRENT && jobQueue.length > 0) {
+    const job = jobQueue.shift();
 
-  const task = taskQueue.shift();
-  activeCount++;
+    if (job.deadline && Date.now() >= job.deadline) {
+      job.onDrop?.("EXPIRED");
+      continue;
+    }
 
-  task()
-    .catch((err) => console.error("[Queue] Task error:", err.message))
-    .finally(() => {
-      activeCount--;
-      runNext();
-    });
+    activeCount++;
+    const queueMs = Date.now() - job.enqueuedAt;
+
+    Promise.resolve()
+      .then(() => job.run(queueMs))
+      .catch((err) => {
+        console.error("[Queue] Task error:", err?.message ?? err);
+        job.onDrop?.("TASK_ERROR");
+      })
+      .finally(() => {
+        activeCount--;
+        runNext();
+      });
+  }
 }
 
 /**
- * Menambahkan task ke queue.
- * Jika queue penuh, request tertua dibuang dan onQueueFull dipanggil sebagai fallback.
- *
- * @param {() => Promise<void>} task - Fungsi async yang akan dijalankan
- * @param {() => void} onQueueFull - Callback jika queue penuh (untuk fallback ke client)
+ * @param {object} job
+ * @param {(queueMs:number) => Promise<void>} job.run  dipanggil saat slot tersedia
+ * @param {(reason:"QUEUE_FULL"|"EXPIRED"|"TASK_ERROR") => void} job.onDrop
+ * @param {number} [job.deadline]  epoch ms; lewat dari ini job tidak dijalankan
  */
-export function aiQueue(task, onQueueFull) {
-  if (taskQueue.length >= MAX_QUEUE) {
-    taskQueue.shift(); // buang request paling lama
-    onQueueFull?.();
+export function aiQueue(job) {
+  if (jobQueue.length >= MAX_QUEUE) {
+    const dropped = jobQueue.shift();
+    dropped.onDrop?.("QUEUE_FULL");
   }
-
-  taskQueue.push(task);
+  jobQueue.push({ ...job, enqueuedAt: Date.now() });
   runNext();
+}
+
+export function queueStats() {
+  return {
+    active: activeCount,
+    queued: jobQueue.length,
+    maxConcurrent: MAX_CONCURRENT,
+    maxQueue: MAX_QUEUE,
+  };
 }

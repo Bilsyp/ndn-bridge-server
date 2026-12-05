@@ -1,5 +1,5 @@
 import {
-  makeInMemoryDataStore,
+  makePersistentDataStore,
   RepoProducer,
   PrefixRegStatic,
 } from "@ndn/repo";
@@ -7,142 +7,219 @@ import { Data, Name } from "@ndn/packet";
 import { fromUtf8, toUtf8 } from "@ndn/util";
 
 export let ndnDataStore = null;
+
 const NDN_MEMO_PREFIX = "/ndn/memo";
-const CACHE_FRESHNESS_MS = 5000;
+
+// Lifetime default Decision Object (bisa di-override lewat env MEMO_LIFETIME_MS).
+// Client boleh minta lifetime lain per request (field memoLifetimeMs), lihat websocket-controller.
+// FreshnessPeriod dan expireTime selalu pakai nilai yang sama supaya lifecycle konsisten.
+export const MEMO_LIFETIME_MS = Number(process.env.MEMO_LIFETIME_MS ?? 5000);
+
+const REPO_PATH = "./data/ndn-repo";
+const memoPublishStats = new Map();
+
+const getWIBInfo = () => {
+  const now = new Date();
+
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+
+  const values = Object.fromEntries(
+    parts
+      .filter(({ type }) => type !== "literal")
+      .map(({ type, value }) => [type, value]),
+  );
+
+  return {
+    date: `${values.year}-${values.month}-${values.day}`,
+    timestamp: `${values.year}-${values.month}-${values.day} ${values.hour}:${values.minute}:${values.second} WIB`,
+  };
+};
 export const initNDNRepo = async () => {
   if (ndnDataStore) return;
 
   try {
-    ndnDataStore = await makeInMemoryDataStore();
+    // Persistent DataStore
+    ndnDataStore = await makePersistentDataStore(REPO_PATH);
+
+    // Expose DataStore melalui NDN endpoint
     RepoProducer.create(ndnDataStore, {
       reg: PrefixRegStatic(new Name(NDN_MEMO_PREFIX)),
     });
 
-    console.log(
-      `📂 [NDN Repo] Data Store Ready with prefix: ${NDN_MEMO_PREFIX}`,
-    );
+    console.log(`📂 [NDN Repo] Persistent Data Store Ready: ${REPO_PATH}`);
+    console.log(`📡 [NDN Repo] Prefix registered: ${NDN_MEMO_PREFIX}`);
+    console.log(`⏱️ [NDN Repo] Memo lifetime default: ${MEMO_LIFETIME_MS}ms`);
   } catch (error) {
     console.error(
       "❌ [NDN Repo] Gagal menginisialisasi repository:",
       error.message,
     );
+
     ndnDataStore = null;
     throw error;
   }
 };
+
 /**
- * Menyimpan data hasil kalkulasi AI ke dalam NDN Data Store dengan masa berlaku tertentu.
- * @param {string} memoName - Nama unik paket data (URI/Interest Name)
- * @param {string|number} bitrateIndex - Nilai keputusan bitrate yang akan disimpan
+ * Menyimpan keputusan bitrate ke dalam NDN DataStore.
+ *
+ * Lifecycle:
+ * - FreshnessPeriod menentukan freshness Data dalam konteks NDN.
+ * - expireTime menentukan kapan Data dihapus dari DataStore.
+ *
+ * Keduanya menggunakan lifetime yang sama agar lifecycle konsisten.
+ *
+ * @param {string} memoName
+ * @param {string|number} bitrateIndex
+ * @param {number} [lifetimeMs]  default MEMO_LIFETIME_MS
+ * @returns {Promise<boolean>} true kalau berhasil disimpan
  */
-export const publishMemo = async (memoName, bitrateIndex) => {
-  // 1. Guard Clause: Pastikan store sudah siap dan input valid
+export const publishMemo = async (
+  memoName,
+  bitrateIndex,
+  lifetimeMs = MEMO_LIFETIME_MS,
+) => {
   if (!ndnDataStore) {
     console.warn(
       "⚠️ [NDN Repo] Gagal publish: ndnDataStore belum diinisialisasi.",
     );
-    return;
+    return false;
   }
-  if (bitrateIndex === undefined || bitrateIndex === null) {
+
+  if (!Number.isInteger(Number(bitrateIndex))) {
     console.warn(
-      `⚠️ [NDN Repo] Gagal publish untuk ${memoName}: Data bitrate tidak valid.`,
+      `⚠️ [NDN Repo] Gagal publish untuk ${memoName}: Data bitrate tidak valid (${bitrateIndex}).`,
     );
-    return;
+    return false;
+  }
+
+  if (!Number.isFinite(lifetimeMs) || lifetimeMs <= 0) {
+    lifetimeMs = MEMO_LIFETIME_MS;
   }
 
   try {
-    // 2. Buat objek Nama NDN formal
     const ndnName = new Name(memoName);
 
-    // 3. Siapkan objek Data NDN
     const decisionData = new Data(ndnName);
 
-    // 4. Konversi payload ke format biner (Uint8Array)
     const stringPayload = String(bitrateIndex);
     decisionData.content = toUtf8(stringPayload);
 
-    // 5. Atur masa aktif data di dalam cache (5000 ms = 5 detik)
-    decisionData.freshnessPeriod = CACHE_FRESHNESS_MS;
+    // NDN freshness lifetime.
+    decisionData.freshnessPeriod = lifetimeMs;
+    // Tracking dilakukan setelah publish berhasil
+    const expireTime = Date.now() + lifetimeMs;
 
-    // 6. Masukkan data ke dalam penyimpanan lokal
-    await ndnDataStore.insert(decisionData);
+    await ndnDataStore.insert({ expireTime }, decisionData);
 
-    console.log(
-      `📝 [NDN Repo] Memo Published: ${memoName} -> Value: ${stringPayload} `,
-    );
+    const nowMs = Date.now();
+    const wib = getWIBInfo();
 
-    // Jalankan fungsi debug jika mode debug aktif
-    //    if (DEBUG_MODE) {
-    //      await debugStore();
-    //   }
+    const existing = memoPublishStats.get(memoName);
+
+    if (!existing) {
+      memoPublishStats.set(memoName, {
+        total: 1,
+        todayCount: 1,
+        lastPublishedDate: wib.date,
+        lastPublishedAt: wib.timestamp,
+        lastPublishedAtMs: nowMs,
+        lastLifetimeMs: lifetimeMs,
+      });
+
+      console.log(
+        `🆕 [NDN Repo] FIRST PUBLISH`,
+        `| Memo: ${memoName}`,
+        `| Lifetime: ${(lifetimeMs / 1000).toFixed(2)}s`,
+        `| ${wib.timestamp}`,
+      );
+    } else {
+      const previousPublishedAt = existing.lastPublishedAt;
+      const previousPublishedAtMs = existing.lastPublishedAtMs;
+      const previousLifetimeMs = existing.lastLifetimeMs ?? lifetimeMs;
+
+      const elapsedMs = nowMs - previousPublishedAtMs;
+      const elapsedSec = (elapsedMs / 1000).toFixed(2);
+
+      // Dibandingkan dengan lifetime memo SEBELUMNYA (yang mungkin beda nilainya)
+      const expiredBeforeRepublish = elapsedMs >= previousLifetimeMs;
+
+      const isSameDay = existing.lastPublishedDate === wib.date;
+
+      existing.total += 1;
+      existing.todayCount = isSameDay ? existing.todayCount + 1 : 1;
+
+      existing.lastPublishedDate = wib.date;
+      existing.lastPublishedAt = wib.timestamp;
+      existing.lastPublishedAtMs = nowMs;
+      existing.lastLifetimeMs = lifetimeMs;
+
+      console.log(`🔁 [NDN Repo] RE-PUBLISH | Memo: ${memoName}`);
+
+      console.log(`   ↳ Previous : ${previousPublishedAt}`);
+
+      console.log(`   ↳ Current  : ${wib.timestamp}`);
+
+      console.log(`   ↳ Elapsed  : ${elapsedSec}s`);
+
+      console.log(`   ↳ Lifetime : ${(lifetimeMs / 1000).toFixed(2)}s`);
+
+      console.log(`   ↳ Expired before republish: ${expiredBeforeRepublish}`);
+
+      console.log(
+        `   ↳ Total: ${existing.total}`,
+        `| Today: ${existing.todayCount}`,
+        `| Previously today: ${isSameDay}`,
+      );
+    }
+    return true;
   } catch (error) {
     console.error(
       `❌ [NDN Repo] Gagal menyimpan data untuk nama [${memoName}]:`,
       error.message,
     );
+    return false;
   }
 };
+
 /**
- * Mencari dan mengambil data dari NDN Data Store berdasarkan nama paket (Cache Lookup).
- * @param {string} memoName - Nama unik paket data yang dicari
- * @returns {Promise<string|null>} Mengembalikan data berupa string jika ditemukan (Cache Hit), atau null jika tidak ada (Cache Miss)
+ * Mencari Decision Object berdasarkan nama.
+ *
+ * @param {string} memoName
+ * @returns {Promise<string|null>}
  */
 export const getMemo = async (memoName) => {
-  // 1. Guard Clause: Pastikan store sudah siap digunakan
   if (!ndnDataStore) {
     console.warn("⚠️ [NDN Repo] Gagal lookup: ndnDataStore belum siap.");
     return null;
   }
 
   try {
-    // 2. Ubah string nama pencarian menjadi objek Name NDN resmi
     const ndnName = new Name(memoName);
 
-    // 3. Tarik data dari store
+    // DataStore menggunakan Interest untuk lookup.
     const dataPacket = await ndnDataStore.get(ndnName);
 
-    // 4. Jika data tidak ditemukan di store, kembalikan null (Cache Miss)
     if (!dataPacket) {
       return null;
     }
 
-    // 5. Jika ditemukan (Cache Hit), dekode payload biner (Uint8Array) kembali ke string
-    const cachedValue = fromUtf8(dataPacket.content);
-    return cachedValue;
+    return fromUtf8(dataPacket.content);
   } catch (error) {
-    // 6. Tangani error internal store secara terpisah dari kondisi Cache Miss normal
     console.error(
-      `❌ [NDN Repo] Error saat melakukan lookup nama [${memoName}]:`,
+      `❌ [NDN Repo] Error saat lookup nama [${memoName}]:`,
       error.message,
     );
+
     return null;
-  }
-};
-
-export const debugStore = async () => {
-  if (!store) {
-    console.log("⚠️ Store belum diinisialisasi.");
-    return;
-  }
-
-  console.log("--- Isi NDN Repo Saat Ini ---");
-  let count = 0;
-
-  try {
-    // Memanggil listData() menghasilkan generator
-    const allData = store.listData();
-
-    for await (const data of allData) {
-      count++;
-      console.log(`${count}. Name: ${data.name.toString()}`);
-      console.log(`Content: ${fromUtf8(data.content)}`); // Decode content ke string
-      console.log(`Freshness: ${data.freshnessPeriod}ms`);
-    }
-
-    if (count === 0) console.log("📭 Repo kosong.");
-  } catch (error) {
-    console.error("❌ Gagal membaca listData:", error);
-  } finally {
-    console.log("-----------------------------");
   }
 };
